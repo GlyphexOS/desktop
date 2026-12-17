@@ -20,6 +20,7 @@ Without arguments: the window. For scripts and tests:
   glyphexos-desktop backup  CARD FILE.zip
   glyphexos-desktop restore FILE.zip|FILE.img CARD
   glyphexos-desktop install CARD FILE.gxu [BACKUP.zip]      without a backup the card's own boot area is used
+  glyphexos-desktop download FILE.gxu                       the newest GlyphexOS
   glyphexos-desktop repair  CARD FILE.gxu
   glyphexos-desktop ls|get|put|rm|mv|mkdir CARD PATH ...
   glyphexos-desktop unlock  CARD USER SECRET [OUTPUT FOLDER]
@@ -47,6 +48,11 @@ fn cli(a: &[String]) -> Result<()> {
                 None => card::parts_of_card(&d)?,
             };
             println!("GlyphexOS {} installed", card::install(&d, &parts, Path::new(arg(2)?), &job)?);
+        }
+        "download" => {
+            let r = card::latest()?;
+            card::download(&r, Path::new(arg(1)?), &job)?;
+            println!("GlyphexOS {}", r.version);
         }
         "repair" => println!("GlyphexOS {}", card::repair(&open(arg(1)?)?, Path::new(arg(2)?), &job)?),
         "unlock" => {

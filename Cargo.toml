@@ -1,6 +1,6 @@
 [package]
 name = "glyphexos-desktop"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 description = "Looks after the SD card of a Kobo Clara HD that runs GlyphexOS"
 license = "GPL-3.0-only"
