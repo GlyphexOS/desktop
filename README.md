@@ -47,7 +47,7 @@ Downloads are on the [releases page](https://github.com/GlyphexOS/desktop/releas
 * **Windows**: start the `.exe`. Windows warns about an unknown program
   (*More info*, then *Run anyway*) and asks for administrator rights, which
   writing to a whole disk needs.
-* **macOS**: unpack and open it. It is not signed by Apple, so the first time you
+* **macOS** (Intel and Apple Silicon): unpack and open it. It is not signed by Apple, so the first time you
   have to allow it under *System Settings, Privacy & Security*.
 * **Linux**: unpack and run `glyphexos-desktop`. It asks for your password
   through polkit (`pkexec`) when it opens a card.
