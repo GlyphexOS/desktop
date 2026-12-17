@@ -1,0 +1,5 @@
+# GlyphexOS mount table (informational; the kernel mounts these at boot)
+# <source>         <mount point>  <type>  <options>
+/dev/mmcblk0p1     /              ext2    rw
+devfs              /dev           devfs   rw
+proc               /proc          proc    ro
