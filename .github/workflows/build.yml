@@ -39,6 +39,11 @@ jobs:
         run: |
           mkdir glyphexos-desktop && cp target/${{ matrix.target }}/release/glyphexos-desktop README.md LICENSE glyphexos-desktop/
           tar czf glyphexos-desktop-${{ matrix.name }}.tar.gz glyphexos-desktop
+      - name: AppImage (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y libfuse2 || true
+          tools/appimage.sh target/${{ matrix.target }}/release glyphexos-desktop-${{ matrix.name }}.AppImage
       - name: Pack (Windows)
         if: runner.os == 'Windows'
         shell: bash

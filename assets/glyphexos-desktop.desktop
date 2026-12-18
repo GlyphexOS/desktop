@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=GlyphexOS Desktop
+Comment=Look after a Kobo Clara HD that runs GlyphexOS: backups, installing, books, settings
+Exec=glyphexos-desktop
+Icon=glyphexos-desktop
+Terminal=false
+Categories=Utility;

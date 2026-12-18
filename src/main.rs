@@ -5,6 +5,9 @@ mod card;
 mod crypt;
 mod dev;
 mod ext2;
+mod ftp;
+mod organize;
+mod store;
 mod gui;
 mod lua;
 
@@ -23,14 +26,24 @@ Without arguments: the window. For scripts and tests:
   glyphexos-desktop download FILE.gxu                       the newest GlyphexOS
   glyphexos-desktop repair  CARD FILE.gxu
   glyphexos-desktop ls|get|put|rm|mv|mkdir CARD PATH ...
+  glyphexos-desktop set     ftp://[PASSWORD@]ADDRESS KEY VALUE   change a setting of the running reader
+  glyphexos-desktop organize FOLDER [--apply]                     book names from their information
   glyphexos-desktop unlock  CARD USER SECRET [OUTPUT FOLDER]
-CARD: a disk from the list, or an image file.";
+CARD: a disk from the list, an image file, or the reader over Wi-Fi: ftp://[PASSWORD@]ADDRESS";
 
 fn open(p: &str) -> Result<dev::Dev> {
     if let Some(d) = dev::list().into_iter().find(|d| d.path == p) {
         return dev::open(&d);
     }
     dev::open_image(Path::new(p), true)
+}
+
+/// ftp://[password@]address -> the reader over Wi-Fi
+fn net(u: &str) -> Result<store::Net> {
+    let rest = u.strip_prefix("ftp://").context("an address like ftp://192.168.1.177")?;
+    let (pw, host) = rest.rsplit_once('@').map(|(p, h)| (p.to_string(), h)).unwrap_or((String::new(), rest));
+    let host = host.trim_end_matches('/');
+    Ok(store::Net::new(ftp::Ftp::connect(host, &pw)?, host))
 }
 
 fn cli(a: &[String]) -> Result<()> {
@@ -76,8 +89,40 @@ fn cli(a: &[String]) -> Result<()> {
             let root = v.root.clone();
             walk(&mut fs, &v, &root, "", &out)?;
         }
+        "set" => {
+            let mut n = net(arg(1)?)?;
+            n.ftp.set(arg(2)?, a.get(3).map(|s| s.as_str()).unwrap_or(""))?;
+            println!("{} changed", arg(2)?);
+        }
+        "organize" => {
+            let root = PathBuf::from(arg(1)?);
+            fn walk(dir: &Path, rel: &str, out: &mut Vec<String>) {
+                for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                    let n = e.file_name().to_string_lossy().to_string();
+                    let r = if rel.is_empty() { n.clone() } else { format!("{rel}/{n}") };
+                    if e.path().is_dir() { walk(&e.path(), &r, out) } else { out.push(r) }
+                }
+            }
+            let mut files = vec![];
+            walk(&root, "", &mut files);
+            let moves = organize::plan(&files, &mut |r| Ok(std::fs::read(root.join(r))?));
+            let apply = a.iter().any(|x| x == "--apply");
+            for m in moves.iter().filter(|m| m.take) {
+                println!("{}  ->  {}", m.from, m.to);
+                if apply {
+                    let to = root.join(&m.to);
+                    if let Some(d) = to.parent() {
+                        std::fs::create_dir_all(d)?;
+                    }
+                    if !to.exists() {
+                        std::fs::rename(root.join(&m.from), to)?;
+                    }
+                }
+            }
+        }
         c @ ("ls" | "get" | "put" | "rm" | "mv" | "mkdir") => {
-            let mut fs = card::open_fs(&open(arg(1)?)?)?;
+            use store::Files;
+            let mut fs: store::Store = if arg(1)?.starts_with("ftp://") { store::Store::Net(net(arg(1)?)?) } else { store::Store::Card(card::open_fs(&open(arg(1)?)?)?) };
             let p = arg(2)?;
             match c {
                 "ls" => fs.list(p)?.iter().for_each(|e| println!("{}{}  {}", e.name, if e.dir { "/" } else { "" }, e.size)),

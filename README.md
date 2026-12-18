@@ -21,6 +21,16 @@ on your computer, and this program does the rest.
   series), and sort them into the categories of the library on the reader.
 * **Settings**: language, home screen, reading app, and the settings file
   itself.
+* **Over Wi-Fi, no card reader**: connect to the reader's FTP server (its
+  address is in Settings > Wi-Fi & FTP). Books, all files, logs and settings
+  work as with the card; settings are changed in the running reader at once.
+  Changing settings this way needs a password on the reader's FTP server, which
+  the program can set the first time. It can remember the password (in a file
+  only your user account can read).
+* **Organize books** on the reader or in a folder on your computer: names from
+  the books' own information, `Title - Author (Year).epub`, series in their
+  folder as `01 - Title - Author (Year).epub`. Titles in any language stay as
+  they are; you see every new name before anything is renamed.
 * **Encrypted homes**: open one with its PIN, password or recovery key and copy
   the files out.
 * **When something is broken**: read and save the logs, go back to the built-in
@@ -49,8 +59,10 @@ Downloads are on the [releases page](https://github.com/GlyphexOS/desktop/releas
   writing to a whole disk needs.
 * **macOS** (Intel and Apple Silicon): unpack and open it. It is not signed by Apple, so the first time you
   have to allow it under *System Settings, Privacy & Security*.
-* **Linux**: unpack and run `glyphexos-desktop`. It asks for your password
-  through polkit (`pkexec`) when it opens a card.
+* **Linux**: the `.AppImage` runs on most systems as it is: make it
+  executable (`chmod +x glyphexos-desktop-linux-x86_64.AppImage`, or in the
+  file's properties) and start it. The `.tar.gz` has the bare program. It asks
+  for your password through polkit (`pkexec`) when it opens a card.
 
 ## First steps
 
@@ -70,7 +82,9 @@ cargo test --release
 A current stable Rust is all it needs. The file system code (ext2, written for
 this so that Windows and macOS can use the card) is in `src/ext2.rs`, the
 encrypted homes are in `src/crypt.rs`, and everything that touches a whole card
-is in `src/card.rs`. There are a few commands for scripts, see
-`glyphexos-desktop help`.
+is in `src/card.rs`, the reader over Wi-Fi in `src/ftp.rs` and `src/store.rs`,
+the book names in `src/organize.rs`. There are a few commands for scripts, see
+`glyphexos-desktop help`. `tools/appimage.sh` packs a release build as an
+AppImage.
 
 GNU GPL v3. Not affiliated with Rakuten Kobo. At your own risk.

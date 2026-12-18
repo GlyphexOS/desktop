@@ -3,7 +3,8 @@
 use crate::card::{self, gb, Info, Job, Kind};
 use crate::crypt::Vault;
 use crate::dev::{self, Dev, Disk};
-use crate::ext2::{Entry, Fs};
+use crate::ext2::Entry;
+use crate::store::{Files, Net, Store};
 use crate::lua::{self, Val};
 use anyhow::{Context, Result};
 use eframe::egui::{self, Align, Color32, Layout, RichText};
@@ -36,7 +37,7 @@ const PAGES: [(Page, &str); 9] = [
     (Page::About, "About"),
 ];
 
-type Shared = Arc<Mutex<Fs>>;
+type Shared = Arc<Mutex<Store>>;
 type Done = Box<dyn FnOnce(&mut App) + Send>;
 struct Task {
     job: Job,
@@ -91,6 +92,21 @@ pub struct App {
     vault_list: Vec<(String, Entry)>,
     log: (String, String),
     filter: String,
+    /// the reader over Wi-Fi: address, password, remember it
+    net: crate::store::Saved,
+    /// the settings file as it was read, to send only what changed over Wi-Fi
+    conf_orig: String,
+    /// book files to rename (Books > Organize): where, and what
+    organize: Option<Organize>,
+}
+
+enum OrgRoot {
+    Reader(String),
+    Computer(PathBuf),
+}
+struct Organize {
+    root: OrgRoot,
+    moves: Vec<crate::organize::Move>,
 }
 
 /// `image`: an image file to open at once; `page`: the page to show.
@@ -219,6 +235,9 @@ impl App {
             vault_list: vec![],
             log: Default::default(),
             filter: String::new(),
+            net: crate::store::load_saved(),
+            conf_orig: String::new(),
+            organize: None,
         }
     }
     fn error(&mut self, e: impl std::fmt::Display) {
@@ -245,7 +264,7 @@ impl App {
         });
         self.task = Some(Task { job, rx, title: title.into() });
     }
-    fn with<T>(&mut self, f: impl FnOnce(&mut Fs) -> Result<T>) -> Option<T> {
+    fn with<T>(&mut self, f: impl FnOnce(&mut Store) -> Result<T>) -> Option<T> {
         let Some(fs) = self.fs.clone() else { return None };
         let r = f(&mut fs.lock().unwrap());
         match r {
@@ -257,7 +276,7 @@ impl App {
         }
     }
     /// The same for something that changes the card: written at once.
-    fn change<T>(&mut self, f: impl FnOnce(&mut Fs) -> Result<T>) -> Option<T> {
+    fn change<T>(&mut self, f: impl FnOnce(&mut Store) -> Result<T>) -> Option<T> {
         self.with(|fs| {
             let v = f(fs);
             fs.sync()?;
@@ -274,7 +293,7 @@ impl App {
         if i.kind == Kind::Glyphex {
             match card::open_fs(&d) {
                 Ok(fs) => {
-                    self.fs = Some(Arc::new(Mutex::new(fs)));
+                    self.fs = Some(Arc::new(Mutex::new(Store::Card(fs))));
                     self.load_card();
                 }
                 Err(e) => self.error(format!("{e:#}")),
@@ -289,6 +308,7 @@ impl App {
             self.user = self.users.first().cloned().unwrap_or_default();
         }
         self.conf = self.with(|fs| fs.read("/etc/glyphex.conf")).map(|b| String::from_utf8_lossy(&b).to_string()).unwrap_or_default();
+        self.conf_orig = self.conf.clone();
         self.conf_dirty = false;
         self.set_user();
         self.files = Browser { path: "/".into(), stale: true, ..Default::default() };
@@ -394,6 +414,8 @@ impl App {
             }
         });
         ui.add_space(12.0);
+        self.wifi_box(ui);
+        ui.add_space(12.0);
         let Some((name, _, i)) = &self.card else { return };
         let (name, i) = (name.clone(), i.clone());
         egui::Frame::group(ui.style()).inner_margin(18.0).show(ui, |ui| {
@@ -432,6 +454,83 @@ impl App {
                     self.good("You can take the card out now.");
                 }
             });
+        });
+    }
+
+    fn is_net(&self) -> bool {
+        self.fs.as_ref().is_some_and(|f| matches!(*f.lock().unwrap(), Store::Net(_)))
+    }
+
+    /// The reader over Wi-Fi: no card reader needed for books, settings, files and logs.
+    fn wifi_box(&mut self, ui: &mut egui::Ui) {
+        egui::Frame::group(ui.style()).inner_margin(18.0).show(ui, |ui| {
+            ui.set_min_width(560.0);
+            ui.label(RichText::new("Or the reader itself, over Wi-Fi").size(18.0).strong());
+            if self.is_net() {
+                let (host, info) = {
+                    let f = self.fs.clone().unwrap();
+                    let mut g = f.lock().unwrap();
+                    let n = g.net().unwrap();
+                    (n.host.clone(), (n.ftp.info("version"), n.ftp.info("battery"), n.ftp.info("password") == "1", n.ftp.info("user")))
+                };
+                ui.label(format!("Connected to {host}: GlyphexOS {}, {}, battery {} %", info.0, if info.3.is_empty() { "reader".into() } else { info.3.clone() }, info.1));
+                ui.label(RichText::new("Books, settings, all files and logs work as with the card. The settings are changed in the running system at once.").weak());
+                if !info.2 {
+                    ui.colored_label(RED, "The FTP server has no password: anybody in your network can reach the reader's files, and settings cannot be changed over Wi-Fi.");
+                    ui.horizontal(|ui| {
+                        ui.label("New password:");
+                        ui.add(egui::TextEdit::singleline(&mut self.net.password).password(true).desired_width(200.0));
+                        if ui.add_enabled(self.net.password.len() >= 4, egui::Button::new("Set it on the reader")).clicked() {
+                            let pw = self.net.password.clone();
+                            let f = self.fs.clone().unwrap();
+                            let r = f.lock().unwrap().net().unwrap().ftp.set("ftp.password", &pw);
+                            match r {
+                                Ok(()) => {
+                                    if let Some(n) = f.lock().unwrap().net() {
+                                        n.ftp.info.retain(|(k, _)| k != "password");
+                                        n.ftp.info.push(("password".into(), "1".into()));
+                                    }
+                                    crate::store::save_saved(&self.net);
+                                    self.good("The reader has a password now. Keep it: you need it to connect.")
+                                }
+                                Err(e) => self.error(format!("{e:#}")),
+                            }
+                        }
+                    });
+                }
+                if ui.button("Disconnect").clicked() {
+                    self.fs = None;
+                    self.users.clear();
+                    self.library = None;
+                    self.good("Disconnected.");
+                }
+                return;
+            }
+            ui.label("On the reader, Wi-Fi and the FTP server must be on. Settings > Wi-Fi & FTP shows its address.");
+            egui::Grid::new("net").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
+                ui.label("Address");
+                ui.add(egui::TextEdit::singleline(&mut self.net.host).hint_text("192.168.1.177").desired_width(240.0));
+                ui.end_row();
+                ui.label("Password");
+                ui.add(egui::TextEdit::singleline(&mut self.net.password).password(true).hint_text("empty if it has none").desired_width(240.0));
+                ui.end_row();
+            });
+            ui.checkbox(&mut self.net.remember, "Remember the password on this computer (only your user account can read it)");
+            if ui.add_enabled(!self.net.host.trim().is_empty(), egui::Button::new(RichText::new("Connect").strong())).clicked() {
+                let (host, pw) = (self.net.host.trim().to_string(), self.net.password.clone());
+                crate::store::save_saved(&self.net);
+                self.start("Connecting to the reader", move |j| {
+                    j.say(&format!("Asking {host}"));
+                    let f = crate::ftp::Ftp::connect(&host, &pw)?;
+                    let net = Net::new(f, &host);
+                    Ok(Box::new(move |a: &mut App| {
+                        a.card = None;
+                        a.fs = Some(Arc::new(Mutex::new(Store::Net(net))));
+                        a.load_card();
+                        a.good("Connected over Wi-Fi.");
+                    }))
+                });
+            }
         });
     }
 
@@ -846,7 +945,7 @@ impl App {
     fn export(&mut self, list: Vec<String>, to: PathBuf) {
         let Some(fs) = self.fs.clone() else { return };
         self.start("Copying to the computer", move |j| {
-            fn walk(fs: &mut Fs, p: &str, to: &std::path::Path, j: &Job, n: &mut usize) -> Result<()> {
+            fn walk(fs: &mut Store, p: &str, to: &std::path::Path, j: &Job, n: &mut usize) -> Result<()> {
                 let name = p.rsplit('/').next().unwrap_or("card");
                 let ino = fs.lookup(p)?.context("gone")?;
                 if let Ok(l) = fs.read_dir_ino(ino) {
@@ -886,9 +985,155 @@ impl App {
             return;
         }
         self.user_row(ui);
-        ui.label(RichText::new("Folders become series. Comics belong into Manga/<series>/Chapter 01.cbz.").weak());
+        if self.organize.is_some() {
+            return self.organize_review(ui);
+        }
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Folders become series. Comics belong into Manga/<series>/Chapter 01.cbz.").weak());
+            if ui.button("Organize the books here…").on_hover_text("Names from the books' own information: Title - Author (Year), series into their folder as 01 - Title - Author (Year)").clicked() {
+                self.organize_reader();
+            }
+            if ui.button("Organize a folder on this computer…").clicked() {
+                if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                    self.organize_computer(p);
+                }
+            }
+        });
         egui::Panel::right("collections").resizable(true).default_size(250.0).show(ui, |ui| self.collections(ui));
         egui::CentralPanel::default().show(ui, |ui| self.browser(ui, true));
+    }
+    fn organize_reader(&mut self) {
+        let Some(fs) = self.fs.clone() else { return };
+        let root = self.books.path.clone();
+        self.start("Reading the books", move |j| {
+            fn walk(fs: &mut Store, dir: &str, rel: &str, out: &mut Vec<String>) {
+                for e in fs.list(dir).unwrap_or_default() {
+                    let r = if rel.is_empty() { e.name.clone() } else { format!("{rel}/{}", e.name) };
+                    if e.dir && !e.name.starts_with('.') {
+                        walk(fs, &join(dir, &e.name), &r, out)
+                    } else if !e.dir {
+                        out.push(r)
+                    }
+                }
+            }
+            let mut files = vec![];
+            walk(&mut fs.lock().unwrap(), &root, "", &mut files);
+            j.begin("Reading", files.len() as u64);
+            let moves = crate::organize::plan(&files, &mut |rel| {
+                j.say(rel);
+                j.add(1)?;
+                fs.lock().unwrap().read(&join(&root, rel))
+            });
+            Ok(Box::new(move |a: &mut App| {
+                if moves.is_empty() {
+                    a.good("Every book here already has a good name.")
+                } else {
+                    a.organize = Some(Organize { root: OrgRoot::Reader(root), moves })
+                }
+            }))
+        });
+    }
+    fn organize_computer(&mut self, root: PathBuf) {
+        self.start("Reading the books", move |j| {
+            fn walk(dir: &std::path::Path, rel: &str, out: &mut Vec<String>) {
+                for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                    let n = e.file_name().to_string_lossy().to_string();
+                    let r = if rel.is_empty() { n.clone() } else { format!("{rel}/{n}") };
+                    if e.path().is_dir() && !n.starts_with('.') {
+                        walk(&e.path(), &r, out)
+                    } else {
+                        out.push(r)
+                    }
+                }
+            }
+            let mut files = vec![];
+            walk(&root, "", &mut files);
+            j.begin("Reading", files.len() as u64);
+            let moves = crate::organize::plan(&files, &mut |rel| {
+                j.say(rel);
+                j.add(1)?;
+                Ok(std::fs::read(root.join(rel))?)
+            });
+            Ok(Box::new(move |a: &mut App| {
+                if moves.is_empty() {
+                    a.good("Every book there already has a good name.")
+                } else {
+                    a.organize = Some(Organize { root: OrgRoot::Computer(root), moves })
+                }
+            }))
+        });
+    }
+    fn organize_review(&mut self, ui: &mut egui::Ui) {
+        let (n, total, place) = {
+            let o = self.organize.as_ref().unwrap();
+            (o.moves.iter().filter(|m| m.take).count(), o.moves.len(), match &o.root { OrgRoot::Reader(p) => p.clone(), OrgRoot::Computer(p) => p.display().to_string() })
+        };
+        ui.label(RichText::new(format!("New names for {n} of {total} books in {place}")).size(18.0).strong());
+        ui.label(RichText::new("From each book's own information. Names you gave yourself (Title - Author) are not ticked. Nothing is deleted.").weak());
+        ui.horizontal(|ui| {
+            if ui.add_enabled(n > 0, big("Rename")).clicked() {
+                let o = self.organize.take().unwrap();
+                let moves: Vec<_> = o.moves.into_iter().filter(|m| m.take).collect();
+                match o.root {
+                    OrgRoot::Computer(root) => {
+                        let mut done = 0;
+                        for m in &moves {
+                            let to = root.join(&m.to);
+                            if let Some(d) = to.parent() {
+                                let _ = std::fs::create_dir_all(d);
+                            }
+                            if !to.exists() && std::fs::rename(root.join(&m.from), &to).is_ok() {
+                                done += 1
+                            }
+                        }
+                        self.good(format!("{done} books renamed."));
+                    }
+                    OrgRoot::Reader(root) => {
+                        let mut done = 0;
+                        for m in &moves {
+                            let (a, b) = (join(&root, &m.from), join(&root, &m.to));
+                            if let Some((dir, _)) = b.rsplit_once('/') {
+                                let d = dir.to_string();
+                                self.with(|fs| if fs.exists(&d) { Ok(0) } else { fs.mkdir(&d) });
+                            }
+                            if self.change(|fs| fs.rename(&a, &b)).is_some() {
+                                self.moved(&a, &b);
+                                done += 1
+                            }
+                        }
+                        if let Some(f) = self.fs.clone() {
+                            if let Some(n) = f.lock().unwrap().net() {
+                                n.ftp.rescan()
+                            }
+                        }
+                        self.books.stale = true;
+                        self.good(format!("{done} books renamed on the reader."));
+                    }
+                }
+            }
+            if ui.button("Cancel").clicked() {
+                self.organize = None;
+            }
+            if ui.button("Tick all").clicked() {
+                for m in &mut self.organize.as_mut().unwrap().moves {
+                    m.take = true
+                }
+            }
+        });
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            egui::Grid::new("org").num_columns(2).striped(true).spacing([12.0, 6.0]).show(ui, |ui| {
+                if let Some(o) = &mut self.organize {
+                    for m in &mut o.moves {
+                        ui.checkbox(&mut m.take, "");
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(&m.to).strong());
+                            ui.label(RichText::new(format!("was {}", m.from)).weak());
+                        });
+                        ui.end_row();
+                    }
+                }
+            });
+        });
     }
     fn collections(&mut self, ui: &mut egui::Ui) {
         ui.label(RichText::new("Categories").size(18.0).strong());
@@ -943,7 +1188,7 @@ impl App {
             let mut files = vec![];
             let fs = self.fs.clone().unwrap();
             let mut fs = fs.lock().unwrap();
-            fn walk(fs: &mut Fs, p: &str, out: &mut Vec<String>) {
+            fn walk(fs: &mut Store, p: &str, out: &mut Vec<String>) {
                 match fs.list(p) {
                     Ok(l) => l.iter().for_each(|e| walk(fs, &join(p, &e.name), out)),
                     Err(_) if card::is_book(p) => out.push(p.to_string()),
@@ -1034,10 +1279,33 @@ impl App {
         });
         ui.horizontal(|ui| {
             if ui.add_enabled(self.conf_dirty, big("Save")).clicked() {
-                let c = self.conf.clone();
-                if self.change(|fs| fs.write("/etc/glyphex.conf", c.as_bytes())).is_some() {
-                    self.conf_dirty = false;
-                    self.good("Saved. The reader uses it from the next start.");
+                if self.is_net() {
+                    // over Wi-Fi: each change through the running system (it would write its own file over ours)
+                    let kv = |t: &str| -> Vec<(String, String)> {
+                        t.lines().filter(|l| !l.trim_start().starts_with('#')).filter_map(|l| l.split_once('=')).map(|(a, b)| (a.trim().to_string(), b.trim().to_string())).collect()
+                    };
+                    let (old, new) = (kv(&self.conf_orig), kv(&self.conf));
+                    let changed: Vec<(String, String)> = new.into_iter().filter(|(k, v)| old.iter().find(|(a, _)| a == k).map(|x| &x.1) != Some(v)).collect();
+                    let f = self.fs.clone().unwrap();
+                    let mut errs = vec![];
+                    for (k, v) in &changed {
+                        if let Err(e) = f.lock().unwrap().net().unwrap().ftp.set(k, v) {
+                            errs.push(format!("{e:#}"))
+                        }
+                    }
+                    if errs.is_empty() {
+                        self.conf_orig = self.conf.clone();
+                        self.conf_dirty = false;
+                        self.good(format!("{} changes made on the reader; they apply at once.", changed.len()));
+                    } else {
+                        self.error(errs.join("; "));
+                    }
+                } else {
+                    let c = self.conf.clone();
+                    if self.change(|fs| fs.write("/etc/glyphex.conf", c.as_bytes())).is_some() {
+                        self.conf_dirty = false;
+                        self.good("Saved. The reader uses it from the next start.");
+                    }
                 }
             }
             if ui.add_enabled(self.conf_dirty, egui::Button::new("Undo changes")).clicked() {
@@ -1075,8 +1343,8 @@ impl App {
                     self.start("Opening", move |j| {
                         j.say("Working out the key");
                         let root = format!("/home/{u}.crypt");
-                        let v = Vault::open(&mut fs.lock().unwrap(), &root, &s)?;
-                        let l = v.list(&mut fs.lock().unwrap(), &root)?;
+                        let v = Vault::open(&mut *fs.lock().unwrap(), &root, &s)?;
+                        let l = v.list(&mut *fs.lock().unwrap(), &root)?;
                         Ok(Box::new(move |a: &mut App| {
                             a.vault = Some(v);
                             a.vault_dir = vec![(String::new(), root)];
@@ -1146,7 +1414,7 @@ impl App {
     }
     fn vault_reload(&mut self) {
         let (Some(fs), Some(v)) = (self.fs.clone(), &self.vault) else { return };
-        match v.list(&mut fs.lock().unwrap(), &self.vault_dir.last().unwrap().1) {
+        match v.list(&mut *fs.lock().unwrap(), &self.vault_dir.last().unwrap().1) {
             Ok(l) => self.vault_list = l,
             Err(e) => self.error(format!("{e:#}")),
         }
@@ -1155,7 +1423,7 @@ impl App {
         let (Some(fs), Some(v)) = (self.fs.clone(), self.vault.take()) else { return };
         let user = self.vault_user.clone();
         self.start("Copying and decrypting", move |j| {
-            fn walk(fs: &mut Fs, v: &Vault, name: &str, p: &str, ino: Option<u32>, to: &std::path::Path, j: &Job, n: &mut usize) -> Result<()> {
+            fn walk(fs: &mut Store, v: &Vault, name: &str, p: &str, ino: Option<u32>, to: &std::path::Path, j: &Job, n: &mut usize) -> Result<()> {
                 if let Some(i) = ino {
                     j.say(name);
                     let mut f = std::fs::File::create(to.join(clean(name)))?;

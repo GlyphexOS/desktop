@@ -1,7 +1,8 @@
 //! Encrypted homes (gocryptfs format, GlyphexOS docs/encryption.md): opened with
 //! the PIN, the password or the recovery key, and read. Nothing is changed.
 
-use crate::ext2::{Entry, Fs};
+use crate::ext2::Entry;
+use crate::store::Files;
 use aes::cipher::{Array, BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
 use aes::Aes256;
 use aes_gcm::aead::{Aead, Payload};
@@ -106,7 +107,7 @@ fn eme_open(key: &[u8; 32], tweak: &[u8], data: &[u8]) -> Result<Vec<u8>> {
 
 impl Vault {
     /// `secret`: the PIN or password, or 64 hex digits of the recovery key.
-    pub fn open(fs: &mut Fs, root: &str, secret: &str) -> Result<Vault> {
+    pub fn open(fs: &mut dyn Files, root: &str, secret: &str) -> Result<Vault> {
         let conf: serde_json::Value = serde_json::from_slice(&fs.read(&format!("{root}/gocryptfs.conf"))?)?;
         let flags: Vec<&str> = conf["FeatureFlags"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect()).unwrap_or_default();
         for f in ["GCMIV128", "DirIV", "EMENames", "HKDF", "Raw64"] {
@@ -134,7 +135,7 @@ impl Vault {
         v.list(fs, root).context("Wrong recovery key.")?;
         Ok(v)
     }
-    fn name(&self, fs: &mut Fs, dir: &str, iv: &[u8], c: &str) -> Result<String> {
+    fn name(&self, fs: &mut dyn Files, dir: &str, iv: &[u8], c: &str) -> Result<String> {
         let mut c = c.to_string();
         if c.starts_with("gocryptfs.longname.") {
             c = String::from_utf8(fs.read(&format!("{dir}/{c}.name"))?)?.trim().to_string();
@@ -147,7 +148,7 @@ impl Vault {
         Ok(String::from_utf8(p[..p.len() - n].to_vec())?)
     }
     /// What is in a folder (given by its encrypted path): real name, and the entry on the card.
-    pub fn list(&self, fs: &mut Fs, dir: &str) -> Result<Vec<(String, Entry)>> {
+    pub fn list(&self, fs: &mut dyn Files, dir: &str) -> Result<Vec<(String, Entry)>> {
         let iv = fs.read(&format!("{dir}/gocryptfs.diriv"))?;
         let mut out = vec![];
         for e in fs.list(dir)? {
@@ -160,7 +161,7 @@ impl Vault {
         Ok(out)
     }
     /// Read a file; the pieces go to `sink` in order.
-    pub fn read_to(&self, fs: &mut Fs, ino: u32, sink: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
+    pub fn read_to(&self, fs: &mut dyn Files, ino: u32, sink: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
         let mut head: Option<[u8; 16]> = None;
         let mut buf: Vec<u8> = vec![];
         let mut n = 0u64;
